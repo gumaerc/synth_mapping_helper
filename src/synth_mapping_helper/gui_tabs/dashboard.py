@@ -629,6 +629,183 @@ def wall_spacing_card(action_btn_cls: Any) -> None:
                 func=lambda data, **kwargs: _space_walls(data, interval=(4*data.bpm/60)/wall_limit.parsed_value),
             )
 
+def _copy_positions_logic(
+    source: synth_format.ClipboardDataContainer,
+    destination: synth_format.ClipboardDataContainer,
+    max_distance: float,
+) -> synth_format.ClipboardDataContainer:
+    result = synth_format.ClipboardDataContainer(
+        bpm=destination.bpm,
+        original_json=destination.original_json,
+        selection_length=destination.selection_length,
+    )
+
+    for note_type in synth_format.NOTE_TYPES:
+        src_notes = sorted(getattr(source, note_type).items())
+        dst_notes = sorted(getattr(destination, note_type).items())
+
+        if not src_notes or not dst_notes:
+            continue
+
+        dst_times = np.array([
+            synth_format.round_time_to_fractions(nodes[0, 2])
+            for _, nodes in dst_notes
+        ])
+
+        out: synth_format.SINGLE_COLOR_NOTES = {}
+        for _, src_nodes in src_notes:
+            head_z = synth_format.round_time_to_fractions(src_nodes[0, 2])
+            idx = int(np.argmin(np.abs(dst_times - head_z)))
+            if abs(dst_times[idx] - head_z) > max_distance:
+                continue
+
+            snapped_nodes = []
+            used_z = set()
+            for src_node in src_nodes:
+                node_z = synth_format.round_time_to_fractions(float(src_node[2]))
+                idx = int(np.argmin(np.abs(dst_times - node_z)))
+                dist = abs(dst_times[idx] - node_z)
+                if dist <= max_distance:
+                    snapped_z = dst_times[idx]
+                else:
+                    snapped_z = node_z
+
+                if snapped_z in used_z:
+                    continue
+
+                used_z.add(snapped_z)
+                new_node = src_node.copy()
+                new_node[2] = snapped_z
+                snapped_nodes.append(new_node)
+
+            if not snapped_nodes:
+                continue
+
+            new_nodes = np.array(snapped_nodes)
+            out[new_nodes[0, 2]] = new_nodes
+
+        setattr(result, note_type, out)
+
+    result.walls = destination.walls
+    result.lights = destination.lights
+    result.effects = destination.effects
+
+    # snap single notes onto rails to correct for timing-induced position drift
+    result.apply_for_note_types(rails.snap_singles_to_rail)
+
+    return result
+
+
+def position_copy_card(action_btn_cls: Any) -> None:
+    app.storage.user.setdefault("position_copy_source", "")
+    app.storage.user.setdefault("position_copy_destination", "")
+
+    @handle_errors
+    def _push_clipboard_to_target(target_key: str) -> None:
+        with safe_clipboard_data(use_original=False, realign_start=False) as data:
+            app.storage.user[target_key] = data.to_clipboard_json(realign_start=False)
+
+    @handle_errors
+    def _clear_target(target_key: str) -> None:
+        app.storage.user[target_key] = ""
+
+    @ui.refreshable
+    def _data_selection_button(label: str, target_key: str) -> ui.button:
+        storage = app.storage.user
+
+        def _replace_tooltip(element: ui.element, text: str) -> None:
+            for child in element:
+                if isinstance(child, ui.tooltip):
+                    child.set_text(text)
+                    child.update()
+                    break
+
+        def _update_style(event: str) -> None:
+            has_data = bool(storage.get(target_key))
+            if event == "hover":
+                if has_data:
+                    _replace_tooltip(btn, f"Clear {label} clipboard data")
+                    btn.set_background_color("red")
+                    btn.set_icon("content_paste_off")
+                else:
+                    _replace_tooltip(btn, f"Paste {label} clipboard data from clipboard")
+                    btn.set_background_color("primary")
+                    btn.set_icon("content_paste_search")
+            elif event == "leave":
+                if has_data:
+                    _replace_tooltip(btn, f"Clear {label} clipboard data")
+                    btn.set_background_color("green")
+                    btn.set_icon("content_paste_go")
+                else:
+                    _replace_tooltip(btn, f"Paste {label} clipboard data from clipboard")
+                    btn.set_background_color("primary")
+                    btn.set_icon("content_paste_search")
+
+        btn = ui.button(
+            icon="content_paste_search",
+            on_click=lambda ev: _push_clipboard_to_target(target_key) if not storage.get(target_key) else _clear_target(target_key),
+        )
+        _update_style("leave")
+        with btn:
+            ui.tooltip(f"Paste {label} clipboard data from clipboard")
+
+        btn.on("mouseenter", lambda ev: _update_style("hover"))
+        btn.on("mouseleave", lambda ev: _update_style("leave"))
+        return btn
+
+    with ui.card():
+        ui.label("Position Copy")
+        with ui.row().classes("w-40 justify-between items-center"):
+            ui.label("Source")
+            _data_selection_button("Source", "position_copy_source")
+        with ui.row().classes("w-40 justify-between items-center"):
+            ui.label("Destination")
+            _data_selection_button("Destination", "position_copy_destination")
+
+        max_distance_input = make_input(
+            "Max Distance", "0.5", "position_copy_max_distance",
+            suffix="b",
+            tooltip="Maximum beat distance for matching a destination note to a source note. Notes further than this are dropped.",
+        )
+
+        with ui.row().classes("w-full justify-end"):
+            storage = app.storage.user
+
+            @handle_errors
+            def _copy_positions() -> None:
+                source_json = storage.get("position_copy_source", "")
+                destination_json = storage.get("position_copy_destination", "")
+                source = synth_format.ClipboardDataContainer.from_json(source_json)
+                destination = synth_format.ClipboardDataContainer.from_json(destination_json)
+
+                try:
+                    max_dist = max_distance_input.parsed_value
+                except Exception:
+                    raise PrettyError("Invalid max distance value")
+
+                result = _copy_positions_logic(source, destination, max_distance=max_dist)
+
+                write_clipboard(result.to_clipboard_json(realign_start=False))
+                counts = result.get_counts()
+                info(
+                    "Completed: 'Copy positions'",
+                    caption=pretty_list([
+                        f"{counts[note_type]['total']} {note_type if counts[note_type]['total'] != 1 else note_type.rstrip('s')}"
+                        for note_type in ("notes", "rails", "rail_nodes", "walls")
+                    ]),
+                )
+
+            merge_btn = ui.button(
+                icon="rebase_edit",
+                on_click=lambda ev: _copy_positions(),
+            )
+            merge_btn.tooltip("Copy positions from source to destination")
+            merge_btn.bind_enabled_from(
+                storage, "position_copy_source",
+                backward=lambda v: bool(v) and bool(storage.get("position_copy_destination"))
+            )
+            merge_btn.props("outline").classes("w-12 h-10")
+
 card_funcs: list[Callable[[Any], None]] = [
     offset_card,
     scaling_card,
